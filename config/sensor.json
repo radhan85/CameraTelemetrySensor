@@ -1,0 +1,15 @@
+{
+  "receiver_ip": "192.168.0.108",
+  "camera_port": 5004,
+  "gps_port": 5005,
+  "motor_command_port": 5006,
+  "motor_ack_port": 5007,
+  "camera_device": "0",
+  "camera_width": 640,
+  "camera_height": 480,
+  "camera_fps": 30,
+  "gps_serial_port": "",
+  "gps_baud": 9600,
+  "gps_simulated": true,
+  "motor_commands_enabled": false
+}
