@@ -2,6 +2,7 @@
 #include "protocol/GpsNmea.h"
 #include "protocol/JpegPacketizer.h"
 #include "protocol/MotorPacket.h"
+#include "protocol/MotorCommandSimulator.h"
 
 #include <QCoreApplication>
 #include <QCommandLineParser>
@@ -18,7 +19,6 @@
 
 #include <cstdint>
 #include <iostream>
-#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -327,7 +327,8 @@ int main(int argc, char *argv[])
 
     QUdpSocket motorCommandSocket;
     QUdpSocket motorAckSocket;
-    std::unordered_set<uint32_t> processedMotorCommands;
+    Protocol::MotorCommandSimulator motorSimulator(
+        boolValue(config, "motor_simulation_enabled", false));
     if (!motorCommandSocket.bind(
             QHostAddress::AnyIPv4, motorCommandPort,
             QUdpSocket::ShareAddress)) {
@@ -360,42 +361,35 @@ int main(int argc, char *argv[])
                             &sender, &senderPort) != 12)
                         continue;
 
-                    Protocol::MotorPacket command;
-                    if (!Protocol::decodeMotorPacket(
-                            reinterpret_cast<const uint8_t *>(datagram.data()),
-                            datagram.size(), command) ||
-                        command.type != 1) {
-                        std::cerr << "Rejected invalid motor command\n";
-                        continue;
-                    }
-
                     if (sender != receiver) {
                         std::cerr << "Ignored motor command from unexpected source "
                                   << sender.toString().toStdString() << '\n';
                         continue;
                     }
 
-                    if (processedMotorCommands.size() >= 4096)
-                        processedMotorCommands.clear();
-                    if (!processedMotorCommands.insert(command.commandId).second) {
-                        std::cerr << "Ignored duplicate motor command "
-                                  << command.commandId << '\n';
+                    const auto result = motorSimulator.processDatagram(
+                        reinterpret_cast<const uint8_t *>(datagram.constData()),
+                        static_cast<std::size_t>(datagram.size()));
+                    if (!result.valid) {
+                        std::cerr << "Rejected invalid motor command or CRC\n";
                         continue;
                     }
+                    if (!result.duplicate && result.simulated) {
+                        std::cout << result.logLabel << " · command ID "
+                                  << result.command.commandId << '\n';
+                    } else if (result.duplicate) {
+                        std::cout << "Ignored duplicate motor command · ID "
+                                  << result.command.commandId << '\n';
+                    } else {
+                        std::cout << "MOTOR SIMULATION DISABLED · command rejected · ID "
+                                  << result.command.commandId << '\n';
+                    }
 
-                    // Physical motor activation is permanently disabled.
-                    // Direction 0 is the Laptop 1 rejected/disabled ACK status.
-                    Protocol::MotorPacket acknowledgement{
-                        2,
-                        0,
-                        command.commandId,
-                        0
-                    };
                     const auto ack =
-                        Protocol::encodeMotorPacket(acknowledgement);
+                        Protocol::encodeMotorPacket(result.acknowledgement);
                     const qint64 ackSent = motorAckSocket.writeDatagram(
                         reinterpret_cast<const char *>(ack.data()),
-                        ack.size(),
+                        static_cast<qint64>(ack.size()),
                         receiver,
                         motorAckPort);
                     if (ackSent != static_cast<qint64>(ack.size())) {
@@ -412,7 +406,9 @@ int main(int argc, char *argv[])
     std::cout << "Camera UDP port: " << cameraPort << '\n';
     std::cout << "GPS UDP port: " << gpsPort << '\n';
     std::cout << "Motor command UDP port: " << motorCommandPort
-              << " (physical control disabled)\n";
+              << " (physical motor output permanently disabled)\n";
+    std::cout << "Motor simulation: "
+              << (boolValue(config, "motor_simulation_enabled", false) ? "enabled\n" : "disabled\n");
     std::cout << "Motor ACK UDP port: " << motorAckPort << '\n';
     std::cout << "GPS data source: "
               << (simulatedGps ? "gps_simulated" : "gps_sensor") << '\n';

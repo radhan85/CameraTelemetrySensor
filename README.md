@@ -31,11 +31,11 @@ Edit `config/sensor.json` or pass command-line overrides:
 ./build/SensorService/CameraTelemetrySensor --config config/sensor.json
 ```
 
-The initial receiver IP is `192.168.0.108`. The GPS mode defaults to simulated and the motor mode defaults to disabled.
+The current `config/sensor.json` receiver IP is `127.0.0.1` for same-computer localhost simulation. For two laptops, replace it with Laptop 1’s LAN IPv4 address. GPS mode defaults to simulated. `motor_simulation_enabled` is an explicit software-only command simulator setting; `motor_commands_enabled` remains false and is not used to activate physical output.
 
 Real GPS data stops being transmitted after 5 seconds without a valid checksum-verified GGA fix. UART open and runtime errors are reported to stderr. A missing camera prevents the service from starting.
 
-Motor commands are always accepted only for validation and acknowledgement; `motor_commands_enabled` never activates physical motor hardware.
+With `motor_simulation_enabled: true`, valid Left, Right, and Stop packets are logged as `SIMULATED LEFT`, `SIMULATED RIGHT`, and `SIMULATED STOP`. The simulator returns ACK status 1 (accepted by simulator) with the original command ID. Duplicate IDs are not simulated twice and receive the same accepted ACK again. CRC or field failures are rejected. With simulation disabled, valid packets receive rejected status 0. This is software-only: no UART, GPIO, driver, or physical motor output exists in this code path, and physical motor output remains permanently disabled.
 
 Real GPS:
 

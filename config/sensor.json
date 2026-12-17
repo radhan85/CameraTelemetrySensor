@@ -1,5 +1,5 @@
 {
-  "receiver_ip": "192.168.0.108",
+  "receiver_ip": "127.0.0.1",
   "camera_port": 5004,
   "gps_port": 5005,
   "motor_command_port": 5006,
@@ -11,5 +11,6 @@
   "gps_serial_port": "",
   "gps_baud": 9600,
   "gps_simulated": true,
-  "motor_commands_enabled": false
+  "motor_commands_enabled": false,
+  "motor_simulation_enabled": true
 }
