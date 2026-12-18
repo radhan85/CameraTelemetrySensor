@@ -1,4 +1,10 @@
-add_executable(CameraTelemetrySensor main.cpp)
+add_executable(CameraTelemetrySensor
+    main.cpp
+    uart/uart_reader.cpp
+    uart/uart_reader.hpp
+    gps/gps_reader.cpp
+    gps/gps_reader.hpp
+)
 
 target_link_libraries(CameraTelemetrySensor
     PRIVATE

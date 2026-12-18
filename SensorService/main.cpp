@@ -1,8 +1,8 @@
 #include "protocol/CameraPacketCodec.h"
 #include "protocol/GpsNmea.h"
 #include "protocol/JpegPacketizer.h"
-#include "protocol/MotorPacket.h"
-#include "protocol/MotorCommandSimulator.h"
+#include "gps/gps_reader.hpp"
+#include "uart/uart_reader.hpp"
 
 #include <QCoreApplication>
 #include <QCommandLineParser>
@@ -11,7 +11,6 @@
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QSerialPort>
 #include <QTimer>
 #include <QUdpSocket>
 
@@ -99,8 +98,6 @@ int main(int argc, char *argv[])
                       QString::number(intValue(config, "gps_port", 5005))});
     parser.addOption({"motor-command-port", "Motor command UDP port", "port",
                       QString::number(intValue(config, "motor_command_port", 5006))});
-    parser.addOption({"motor-ack-port", "Motor ACK UDP port", "port",
-                      QString::number(intValue(config, "motor_ack_port", 5007))});
     parser.addOption({"camera", "Camera device index or V4L2 path",
                       "device", textValue(config, "camera_device", "0")});
     parser.addOption({"width", "Camera width", "pixels",
@@ -110,7 +107,7 @@ int main(int argc, char *argv[])
     parser.addOption({"fps", "Camera FPS", "fps",
                       QString::number(intValue(config, "camera_fps", 30))});
     parser.addOption({"gps-device", "GPS UART device", "path",
-                      textValue(config, "gps_serial_port", "")});
+                      textValue(config, "gps_serial_port", "/dev/gps_controller")});
     parser.addOption({"gps-baud", "GPS UART baud", "baud",
                       QString::number(intValue(config, "gps_baud", 9600))});
     parser.addOption({"gps-simulated", "Enable simulated GPS (true/false)",
@@ -130,14 +127,11 @@ int main(int argc, char *argv[])
         static_cast<quint16>(parser.value("gps-port").toUInt());
     const quint16 motorCommandPort =
         static_cast<quint16>(parser.value("motor-command-port").toUInt());
-    const quint16 motorAckPort =
-        static_cast<quint16>(parser.value("motor-ack-port").toUInt());
     if (cameraPort == 0 || gpsPort == 0 ||
-        motorCommandPort == 0 || motorAckPort == 0 ||
+        motorCommandPort == 0 ||
         parser.value("camera-port").toUInt() > 65535 ||
         parser.value("gps-port").toUInt() > 65535 ||
-        parser.value("motor-command-port").toUInt() > 65535 ||
-        parser.value("motor-ack-port").toUInt() > 65535) {
+        parser.value("motor-command-port").toUInt() > 65535) {
         std::cerr << "UDP ports must be in the range 1-65535\n";
         return 1;
     }
@@ -175,59 +169,98 @@ int main(int argc, char *argv[])
         std::cout << "Camera opened: " << cameraDevice.toStdString() << '\n';
     } else {
         std::cerr << "Camera unavailable: "
-                  << cameraDevice.toStdString() << '\n';
+                  << cameraDevice.toStdString()
+                  << "; continuing UART and GPS service without video\n";
+    }
+
+    const QString gpsDevice = parser.value("gps-device");
+    GpsReader gpsReader;
+    QObject::connect(&gpsReader, &GpsReader::deviceConnected, &app,
+                     [&](const QString &device) {
+        std::cout << "[UART] GPS connected for monitoring: "
+                  << device.toStdString() << " at " << gpsBaud
+                  << " baud, 8N1, no flow control\n";
+    });
+    QObject::connect(&gpsReader, &GpsReader::deviceDisconnected, &app,
+                     [](const QString &device) {
+        std::cerr << "[UART] GPS disconnected; retrying "
+                  << device.toStdString() << '\n';
+    });
+    QObject::connect(&gpsReader, &GpsReader::nmeaLineReceived, &app,
+                     [](const QString &line) {
+        std::cout << "GPS UART RX: " << line.toStdString() << std::endl;
+    });
+    QObject::connect(&gpsReader, &GpsReader::errorMessage, &app,
+                     [](const QString &message) {
+        std::cerr << "GPS UART: " << message.toStdString() << '\n';
+    });
+    if (!simulatedGps)
+        gpsReader.start(gpsDevice, gpsBaud);
+
+    const bool motorUartEnabled = boolValue(config, "motor_uart_enabled", false);
+    const bool motorUartMonitor = boolValue(config, "motor_uart_monitor", true);
+    const QString motorDevice =
+        textValue(config, "motor_serial_port", "/dev/motor_controller");
+    const int motorBaud = intValue(config, "motor_baud", 115200);
+    const QString motorLineEnding =
+        textValue(config, "motor_line_ending", "lf").toLower();
+    QByteArray motorTerminator;
+    if (motorLineEnding == "lf") motorTerminator = "\n";
+    else if (motorLineEnding == "cr") motorTerminator = "\r";
+    else if (motorLineEnding == "crlf") motorTerminator = "\r\n";
+    else if (motorLineEnding != "none") {
+        std::cerr << "Invalid motor_line_ending; expected none, lf, cr, or crlf\n";
         return 1;
     }
 
-    QSerialPort serial;
-    QByteArray serialBuffer;
-    Protocol::GpsFix latestGps;
-    bool haveGps = false;
-    qint64 lastGpsReadingMs = -1;
-
-    if (!simulatedGps) {
-        const QString gpsDevice = parser.value("gps-device");
-        if (!gpsDevice.isEmpty()) {
-            serial.setPortName(gpsDevice);
-            serial.setBaudRate(parser.value("gps-baud").toInt());
-            if (serial.open(QIODevice::ReadOnly)) {
-                QObject::connect(&serial, &QSerialPort::readyRead, &app, [&]() {
-                    serialBuffer += serial.readAll();
-                    while (serialBuffer.contains('\n')) {
-                        const int end = serialBuffer.indexOf('\n');
-                        const QByteArray line =
-                            serialBuffer.left(end).trimmed();
-                        serialBuffer.remove(0, end + 1);
-                        Protocol::GpsFix fix;
-                        if (Protocol::parseNmea(line.toStdString(), fix) &&
-                            fix.valid) {
-                            latestGps = fix;
-                            haveGps = true;
-                            lastGpsReadingMs =
-                                QDateTime::currentMSecsSinceEpoch();
-                        }
-                    }
-                });
-                QObject::connect(
-                    &serial, &QSerialPort::errorOccurred,
-                    &app, [&](QSerialPort::SerialPortError error) {
-                        if (error != QSerialPort::NoError) {
-                            std::cerr << "GPS UART error: "
-                                      << serial.errorString().toStdString()
-                                      << '\n';
-                        }
-                    });
-                std::cout << "GPS UART opened: "
-                          << gpsDevice.toStdString() << '\n';
-            } else {
-                std::cerr << "GPS UART unavailable: "
-                          << serial.errorString().toStdString()
-                          << "; simulated mode remains disabled\n";
-            }
-        } else {
-            std::cerr << "GPS serial port is empty; real GPS data unavailable\n";
+    UartReader motorUart;
+    bool motorSerialReady = false;
+    QObject::connect(&motorUart, &UartReader::deviceConnected, &app,
+                     [&](const QString &device) {
+        motorSerialReady = motorUartEnabled;
+        std::cout << "[UART] Motor connected for "
+                  << (motorUartEnabled ? "monitoring and forwarding" : "monitoring only")
+                  << ": " << device.toStdString() << " at " << motorBaud
+                  << " baud, 8N1, no flow control\n";
+    });
+    QObject::connect(&motorUart, &UartReader::deviceDisconnected, &app,
+                     [&](const QString &device) {
+        motorSerialReady = false;
+        std::cerr << "[UART] Motor disconnected; retrying "
+                  << device.toStdString() << '\n';
+    });
+    QObject::connect(&motorUart, &UartReader::bytesReceived, &app,
+                     [](const QByteArray &bytes) {
+        QByteArray readable;
+        readable.reserve(bytes.size());
+        for (const char byte : bytes) {
+            const unsigned char value = static_cast<unsigned char>(byte);
+            if (value == '\r') readable += "\\r";
+            else if (value == '\n') readable += "\\n";
+            else if (value == '\t') readable += "\\t";
+            else if (value >= 32 && value <= 126) readable += static_cast<char>(value);
+            else readable += '.';
         }
+        std::cout << "Motor UART RX (" << bytes.size() << " bytes) hex: "
+                  << bytes.toHex(' ').constData() << " | text: "
+                  << readable.constData() << std::endl;
+    });
+    QObject::connect(&motorUart, &UartReader::errorMessage, &app,
+                     [](const QString &message) {
+        std::cerr << "Motor UART: " << message.toStdString() << '\n';
+    });
+    if (motorUartEnabled || motorUartMonitor) {
+        motorUart.start(motorDevice, motorBaud,
+                        motorUartEnabled ? QIODevice::ReadWrite : QIODevice::ReadOnly);
     }
+
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&]() {
+        if (motorUartEnabled && motorSerialReady) {
+            const QByteArray stopCommand = QByteArray("0,0") + motorTerminator;
+            if (!motorUart.writeBytes(stopCommand))
+                std::cerr << "Could not send motor stop command during shutdown\n";
+        }
+    });
 
     uint32_t frameId = 0;
     int cameraReadFailures = 0;
@@ -282,21 +315,14 @@ int main(int argc, char *argv[])
     QTimer gpsTimer;
     gpsTimer.setInterval(1000);
     QObject::connect(&gpsTimer, &QTimer::timeout, &app, [&]() {
-        Protocol::GpsFix fix = latestGps;
+        Protocol::GpsFix fix;
         QString source = "gps_sensor";
         if (simulatedGps) {
             fix = {17.3850, 78.4867, 500.0, 1, 8, true};
             source = "gps_simulated";
-        } else {
-            if (!haveGps) {
-                return;
-            }
-            const qint64 now =
-                QDateTime::currentMSecsSinceEpoch();
-            if (!Protocol::isGpsFixFresh(
-                    lastGpsReadingMs, now, 5000)) {
-                return;
-            }
+        } else if (!gpsReader.latestFreshFix(
+                       fix, QDateTime::currentMSecsSinceEpoch(), 5000)) {
+            return;
         }
 
         const qint64 timestamp =
@@ -326,79 +352,56 @@ int main(int argc, char *argv[])
     gpsTimer.start();
 
     QUdpSocket motorCommandSocket;
-    QUdpSocket motorAckSocket;
-    Protocol::MotorCommandSimulator motorSimulator(
-        boolValue(config, "motor_simulation_enabled", false));
     if (!motorCommandSocket.bind(
             QHostAddress::AnyIPv4, motorCommandPort,
             QUdpSocket::ShareAddress)) {
         std::cerr << "Motor command UDP bind failed: "
-                  << motorCommandSocket.errorString().toStdString()
-                  << '\n';
+                  << motorCommandSocket.errorString().toStdString() << '\n';
     } else {
-        QObject::connect(
-            &motorCommandSocket, &QUdpSocket::readyRead,
-            &app, [&]() {
-                while (motorCommandSocket.hasPendingDatagrams()) {
-                    const qint64 pendingSize =
-                        motorCommandSocket.pendingDatagramSize();
-                    if (pendingSize != 12) {
-                        QByteArray discard(
-                            1, Qt::Uninitialized);
-                        motorCommandSocket.readDatagram(
-                            discard.data(), discard.size());
-                        std::cerr << "Rejected motor datagram with "
-                                     "invalid length\n";
-                        continue;
-                    }
-                    QByteArray datagram(
-                        static_cast<int>(pendingSize),
-                        Qt::Uninitialized);
-                    QHostAddress sender;
-                    quint16 senderPort = 0;
-                    if (motorCommandSocket.readDatagram(
-                            datagram.data(), datagram.size(),
-                            &sender, &senderPort) != 12)
-                        continue;
-
-                    if (sender != receiver) {
-                        std::cerr << "Ignored motor command from unexpected source "
-                                  << sender.toString().toStdString() << '\n';
-                        continue;
-                    }
-
-                    const auto result = motorSimulator.processDatagram(
-                        reinterpret_cast<const uint8_t *>(datagram.constData()),
-                        static_cast<std::size_t>(datagram.size()));
-                    if (!result.valid) {
-                        std::cerr << "Rejected invalid motor command or CRC\n";
-                        continue;
-                    }
-                    if (!result.duplicate && result.simulated) {
-                        std::cout << result.logLabel << " · command ID "
-                                  << result.command.commandId << '\n';
-                    } else if (result.duplicate) {
-                        std::cout << "Ignored duplicate motor command · ID "
-                                  << result.command.commandId << '\n';
-                    } else {
-                        std::cout << "MOTOR SIMULATION DISABLED · command rejected · ID "
-                                  << result.command.commandId << '\n';
-                    }
-
-                    const auto ack =
-                        Protocol::encodeMotorPacket(result.acknowledgement);
-                    const qint64 ackSent = motorAckSocket.writeDatagram(
-                        reinterpret_cast<const char *>(ack.data()),
-                        static_cast<qint64>(ack.size()),
-                        receiver,
-                        motorAckPort);
-                    if (ackSent != static_cast<qint64>(ack.size())) {
-                        std::cerr << "Motor ACK send failed: "
-                                  << motorAckSocket.errorString().toStdString()
-                                  << '\n';
-                    }
+        QObject::connect(&motorCommandSocket, &QUdpSocket::readyRead,
+                         &app, [&]() {
+            while (motorCommandSocket.hasPendingDatagrams()) {
+                const qint64 pendingSize = motorCommandSocket.pendingDatagramSize();
+                if (pendingSize <= 0 || pendingSize > 1200) {
+                    QByteArray discard(1, Qt::Uninitialized);
+                    motorCommandSocket.readDatagram(discard.data(), discard.size());
+                    std::cerr << "Rejected motor datagram with invalid length\n";
+                    continue;
                 }
-            });
+
+                QByteArray datagram(static_cast<int>(pendingSize), Qt::Uninitialized);
+                QHostAddress sender;
+                quint16 senderPort = 0;
+                if (motorCommandSocket.readDatagram(
+                        datagram.data(), datagram.size(), &sender, &senderPort) != pendingSize)
+                    continue;
+                datagram.resize(static_cast<int>(pendingSize));
+
+                if (sender != receiver) {
+                    std::cerr << "Ignored motor command from unexpected source "
+                              << sender.toString().toStdString() << '\n';
+                    continue;
+                }
+
+                const QByteArray command = datagram.trimmed();
+                if (command != "L,500" && command != "R,500" && command != "0,0") {
+                    std::cerr << "Rejected unsupported motor command\n";
+                    continue;
+                }
+                if (!motorUartEnabled || !motorSerialReady) {
+                    std::cerr << "Motor command ignored; motor UART forwarding is disabled or unavailable: "
+                              << command.constData() << '\n';
+                    continue;
+                }
+
+                const QByteArray wireCommand = command + motorTerminator;
+                if (!motorUart.writeBytes(wireCommand)) {
+                    std::cerr << "Motor UART write failed or timed out\n";
+                    continue;
+                }
+                std::cout << "MOTOR UART SENT: " << command.constData() << '\n';
+            }
+        });
     }
 
     std::cout << "SensorService running\n";
@@ -406,10 +409,10 @@ int main(int argc, char *argv[])
     std::cout << "Camera UDP port: " << cameraPort << '\n';
     std::cout << "GPS UDP port: " << gpsPort << '\n';
     std::cout << "Motor command UDP port: " << motorCommandPort
-              << " (physical motor output permanently disabled)\n";
-    std::cout << "Motor simulation: "
-              << (boolValue(config, "motor_simulation_enabled", false) ? "enabled\n" : "disabled\n");
-    std::cout << "Motor ACK UDP port: " << motorAckPort << '\n';
+              << (motorUartEnabled ? " (UART forwarding enabled)\n"
+                                   : " (UART forwarding disabled)\n");
+    std::cout << "Motor UART forwarding: "
+              << (motorUartEnabled ? "enabled\n" : "disabled (monitor only)\n");
     std::cout << "GPS data source: "
               << (simulatedGps ? "gps_simulated" : "gps_sensor") << '\n';
 
