@@ -3,14 +3,16 @@
   "camera_port": 5004,
   "gps_port": 5005,
   "motor_command_port": 5006,
-  "motor_ack_port": 5007,
   "camera_device": "0",
   "camera_width": 640,
   "camera_height": 480,
   "camera_fps": 30,
-  "gps_serial_port": "",
+  "gps_serial_port": "/dev/ttyUSB0",
   "gps_baud": 9600,
-  "gps_simulated": true,
-  "motor_commands_enabled": false,
-  "motor_simulation_enabled": true
+  "gps_simulated": false,
+  "motor_uart_enabled": true,
+  "motor_uart_monitor": true,
+  "motor_serial_port": "/dev/motor_controller",
+  "motor_baud": 115200,
+  "motor_line_ending": "lf"
 }

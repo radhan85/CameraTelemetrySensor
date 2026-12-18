@@ -2,7 +2,6 @@
 #include "protocol/JpegPacketizer.h"
 #include "protocol/GpsNmea.h"
 #include "protocol/MotorPacket.h"
-#include "protocol/MotorCommandSimulator.h"
 
 #include <cassert>
 #include <cstdint>
@@ -64,40 +63,6 @@ int main()
         ackBytes.data(), ackBytes.size(), decoded));
     assert(decoded.type == 2 && decoded.direction == 0 &&
            decoded.commandId == ack.commandId && decoded.rpm == 0);
-
-    Protocol::MotorCommandSimulator simulator(true);
-    const Protocol::MotorPacket commands[] = {
-        {1, 1, 101, 50}, // Left
-        {1, 2, 102, 60}, // Right
-        {1, 0, 103, 0}   // Stop
-    };
-    const char *labels[] = {"SIMULATED LEFT", "SIMULATED RIGHT", "SIMULATED STOP"};
-    for (std::size_t i = 0; i < 3; ++i) {
-        const auto commandBytes = Protocol::encodeMotorPacket(commands[i]);
-        const auto result = simulator.processDatagram(commandBytes.data(), commandBytes.size());
-        assert(result.valid && result.simulated && !result.duplicate);
-        assert(result.acknowledgement.type == 2);
-        assert(result.acknowledgement.direction == 1); // accepted by simulator
-        assert(result.acknowledgement.commandId == commands[i].commandId);
-        assert(result.logLabel == std::string(labels[i]));
-        const auto responseBytes = Protocol::encodeMotorPacket(result.acknowledgement);
-        Protocol::MotorPacket response{};
-        assert(Protocol::decodeMotorPacket(responseBytes.data(), responseBytes.size(), response));
-        assert(response.direction == 1 && response.commandId == commands[i].commandId);
-    }
-    const auto duplicateBytes = Protocol::encodeMotorPacket(commands[0]);
-    const auto duplicate = simulator.processDatagram(duplicateBytes.data(), duplicateBytes.size());
-    assert(duplicate.valid && duplicate.duplicate && duplicate.simulated);
-    assert(duplicate.acknowledgement.direction == 1);
-    assert(simulator.rememberedCommandCount() == 3);
-    auto damagedCommand = duplicateBytes;
-    damagedCommand[5] ^= 0x20;
-    assert(!simulator.processDatagram(damagedCommand.data(), damagedCommand.size()).valid);
-
-    Protocol::MotorCommandSimulator disabledSimulator(false);
-    const auto disabled = disabledSimulator.processDatagram(duplicateBytes.data(), duplicateBytes.size());
-    assert(disabled.valid && !disabled.simulated);
-    assert(disabled.acknowledgement.direction == 0);
 
     std::cout << "Protocol tests passed\n";
     return 0;
